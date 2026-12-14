@@ -1,0 +1,50 @@
+name: Tocan Presence Check
+description: Audit whether AI assistants can find, understand and recommend a local business.
+author: Tocan Tecnologia
+inputs:
+  url:
+    description: Business website URL to audit
+    required: true
+  lang:
+    description: Report language, en or pt-BR
+    required: false
+    default: en
+  fail-under:
+    description: Fail when the score is below this value
+    required: false
+    default: "0"
+  output:
+    description: JSON report path
+    required: false
+    default: presence-report.json
+outputs:
+  score:
+    description: Presence score from 0 to 100
+    value: ${{ steps.audit.outputs.score }}
+runs:
+  using: composite
+  steps:
+    - id: audit
+      shell: bash
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_LANG: ${{ inputs.lang }}
+        INPUT_FAIL_UNDER: ${{ inputs.fail-under }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+      run: |
+        set +e
+        node "$GITHUB_ACTION_PATH/bin/tocan-presence-check.js" "$INPUT_URL" \
+          --lang "$INPUT_LANG" \
+          --format json \
+          --output "$INPUT_OUTPUT" \
+          --fail-under "$INPUT_FAIL_UNDER"
+        status=$?
+        if [ -f "$INPUT_OUTPUT" ]; then
+          score=$(node -e "const fs=require('fs'); const report=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); process.stdout.write(String(report.score));" "$INPUT_OUTPUT")
+          echo "score=$score" >> "$GITHUB_OUTPUT"
+          echo "Tocan Presence Check score: $score/100"
+        fi
+        exit "$status"
+branding:
+  icon: search
+  color: green

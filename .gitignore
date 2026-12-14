@@ -1,0 +1,6 @@
+node_modules/
+coverage/
+*.log
+presence-report.*
+relatorio-presenca.*
+.DS_Store
