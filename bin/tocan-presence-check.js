@@ -15,7 +15,7 @@ Options:
   --lang <en|pt-BR>              Report language (default: en)
   --output <file>                Write the report to a file
   --fail-under <0-100>           Exit with code 1 when the score is below this value
-  --timeout <milliseconds>       Request timeout (default: 10000)
+  --timeout <milliseconds>       Request timeout (default: 15000)
   --help                         Show this help
   --version                      Show the version
 
@@ -26,7 +26,7 @@ Examples:
 `;
 
 function parseArgs(argv) {
-  const options = { format: 'markdown', language: 'en', timeoutMs: 10_000, failUnder: 0 };
+  const options = { format: 'markdown', language: 'en', timeoutMs: 15_000, failUnder: 0 };
   const positional = [];
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -67,7 +67,7 @@ async function main() {
     return;
   }
   if (options.version) {
-    process.stdout.write('0.1.0\n');
+    process.stdout.write('0.1.1\n');
     return;
   }
   if (!options.url) {

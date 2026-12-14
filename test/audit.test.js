@@ -76,3 +76,62 @@ test('returns a zero score when the homepage cannot be fetched', async () => {
   assert.equal(report.homepage.ok, false);
   assert.equal(report.score, 0);
 });
+
+test('reads Organization data inside @graph without treating it as LocalBusiness', async () => {
+  const html = `<!doctype html><html lang="pt-BR"><head>
+    <title>Tocan Tecnologia em Palmas</title>
+    <meta name="description" content="Empresa em construção em Palmas desenvolvendo inteligência artificial para pequenos negócios locais.">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <script type="application/ld+json">
+      {"@context":"https://schema.org","@graph":[
+        {"@type":"https://schema.org/Organization","name":"Tocan Tecnologia",
+         "sameAs":["https://www.instagram.com/gustavocosendey.ia/","https://github.com/gcosendey-oss/tocan-presence-check"],
+         "contactPoint":{"@type":"ContactPoint","telephone":"+55 63 99999-0000","url":"https://wa.me/5563999990000"}},
+        {"@type":"FAQPage","mainEntity":[]}
+      ]}
+    </script></head><body>
+    <h1>Inteligência artificial para pequenos negócios</h1>
+    <p>Serviços e atendimento para empresas de Palmas, com diagnóstico e pilotos acompanhados para validar cada solução antes da implantação definitiva.</p>
+    <a href="https://www.instagram.com/gustavocosendey.ia/">Instagram</a>
+    <a href="https://www.instagram.com/gustavocosendey.ia/">Instagram repetido</a>
+    </body></html>`;
+  const report = await auditUrl('https://tocan.example/', {
+    language: 'pt-BR',
+    fetchImpl: fakeFetch({ '/': { body: html } })
+  });
+  const byId = Object.fromEntries(report.checks.map((check) => [check.id, check]));
+  assert.equal(byId.localBusinessSchema.status, 'warn');
+  assert.equal(byId.localBusinessSchema.evidence, 'Organization');
+  assert.equal(byId.sameAs.status, 'pass');
+  assert.match(byId.sameAs.evidence, /instagram\.com/);
+  assert.equal(byId.phone.status, 'pass');
+  assert.equal(byId.whatsapp.status, 'pass');
+  assert.equal(byId.profileLinks.status, 'warn');
+});
+
+test('retries a transient homepage failure once', async () => {
+  let homepageAttempts = 0;
+  const report = await auditUrl('https://slow.example/', {
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/') {
+        homepageAttempts += 1;
+        if (homepageAttempts === 1) throw new Error('temporary network failure');
+        return response('<html lang="en"><head><title>Slow Business Website</title></head><body>Services and products.</body></html>', { url: String(url) });
+      }
+      return response('Not found', { status: 404, url: String(url) });
+    }
+  });
+  assert.equal(homepageAttempts, 2);
+  assert.equal(report.homepage.ok, true);
+});
+
+test('does not treat question marks alone as a complete FAQ', async () => {
+  const report = await auditUrl('https://questions.example/', {
+    fetchImpl: fakeFetch({
+      '/': { body: '<html lang="en"><head><title>Questions Business</title></head><body>What? Where? When? Services and products for local customers.</body></html>' }
+    })
+  });
+  const faq = report.checks.find((check) => check.id === 'faq');
+  assert.equal(faq.status, 'warn');
+});

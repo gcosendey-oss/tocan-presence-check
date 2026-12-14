@@ -112,7 +112,7 @@ export function normalizeUrl(input) {
   return url;
 }
 
-async function fetchResource(url, { fetchImpl, timeoutMs }) {
+async function fetchOnce(url, { fetchImpl, timeoutMs }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -121,7 +121,7 @@ async function fetchResource(url, { fetchImpl, timeoutMs }) {
       signal: controller.signal,
       headers: {
         accept: 'text/html,application/xhtml+xml,text/plain,application/xml;q=0.9,*/*;q=0.8',
-        'user-agent': 'TocanPresenceCheck/0.1 (+https://github.com/gcosendey-oss/tocan-presence-check)'
+        'user-agent': 'TocanPresenceCheck/0.1.1 (+https://github.com/gcosendey-oss/tocan-presence-check)'
       }
     });
     const text = (await response.text()).slice(0, 2_000_000);
@@ -143,6 +143,16 @@ async function fetchResource(url, { fetchImpl, timeoutMs }) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchResource(url, options) {
+  let result = await fetchOnce(url, options);
+  const retryable = !result.ok && (result.status === 0 || result.status === 408 || result.status === 425 || result.status === 429 || result.status >= 500);
+  if (retryable) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    result = await fetchOnce(url, options);
+  }
+  return result;
 }
 
 function decodeEntities(value = '') {
@@ -200,7 +210,12 @@ function parseJsonLd(html) {
   let invalid = false;
   for (const block of blocks) {
     try {
-      flattenJsonLd(JSON.parse(decodeEntities(block[1]).trim()), objects);
+      const raw = block[1].trim();
+      try {
+        flattenJsonLd(JSON.parse(raw), objects);
+      } catch {
+        flattenJsonLd(JSON.parse(decodeEntities(raw)), objects);
+      }
     } catch {
       invalid = true;
     }
@@ -210,7 +225,9 @@ function parseJsonLd(html) {
 
 function typesOf(object) {
   const type = object?.['@type'];
-  return (Array.isArray(type) ? type : [type]).filter(Boolean).map(String);
+  return (Array.isArray(type) ? type : [type])
+    .filter(Boolean)
+    .map((value) => String(value).replace(/^https?:\/\/schema\.org\//i, ''));
 }
 
 function hasValue(value) {
@@ -228,12 +245,12 @@ export async function auditUrl(input, options = {}) {
   const language = normalizeLanguage(options.language);
   const copy = TEXT[language];
   const fetchImpl = options.fetchImpl || globalThis.fetch;
-  const timeoutMs = options.timeoutMs || 10_000;
+  const timeoutMs = options.timeoutMs || 15_000;
   const requestedUrl = normalizeUrl(input);
   const origin = requestedUrl.origin;
 
-  const [homepage, robots, llms] = await Promise.all([
-    fetchResource(requestedUrl, { fetchImpl, timeoutMs }),
+  const homepage = await fetchResource(requestedUrl, { fetchImpl, timeoutMs });
+  const [robots, llms] = await Promise.all([
     fetchResource(new URL('/robots.txt', origin), { fetchImpl, timeoutMs }),
     fetchResource(new URL('/llms.txt', origin), { fetchImpl, timeoutMs })
   ]);
@@ -271,24 +288,33 @@ export async function auditUrl(input, options = {}) {
   const addressPattern = /\b(?:rua|avenida|av\.|alameda|rodovia|estrada|street|st\.|avenue|ave\.|road|rd\.)\b[^.]{3,100}\b\d{1,6}\b/i;
   const hasAddress = Boolean(addressElement) || addressPattern.test(visibleText);
   const profilePattern = /(?:google\.[^/]+\/maps|maps\.app\.goo\.gl|goo\.gl\/maps|instagram\.com|facebook\.com|linkedin\.com|youtube\.com|tiktok\.com)/i;
-  const profileLinks = absoluteLinks.filter((href) => profilePattern.test(href));
+  const profileLinks = [...new Set(absoluteLinks.filter((href) => profilePattern.test(href)))];
 
   const jsonLd = parseJsonLd(html);
   const localBusiness = jsonLd.objects.find((object) => typesOf(object).some((type) => LOCAL_BUSINESS_TYPES.has(type)));
-  const schemaAddress = localBusiness?.address;
+  const organization = jsonLd.objects.find((object) => typesOf(object).includes('Organization'));
+  const businessEntity = localBusiness || organization;
+  const contactPoints = [businessEntity?.contactPoint].flat().filter(Boolean);
+  const schemaPhone = businessEntity?.telephone || contactPoints.find((point) => point?.telephone)?.telephone;
+  const schemaContactUrls = contactPoints.map((point) => point?.url).filter(Boolean);
+  const schemaAddress = businessEntity?.address;
   const hasSchemaAddress = hasValue(schemaAddress?.streetAddress || schemaAddress?.addressLocality || schemaAddress);
-  const geo = localBusiness?.geo;
+  const geo = businessEntity?.geo;
   const hasGeo = hasValue(geo?.latitude) && hasValue(geo?.longitude);
-  const schemaHours = localBusiness?.openingHoursSpecification || localBusiness?.openingHours;
+  const schemaHours = businessEntity?.openingHoursSpecification || businessEntity?.openingHours;
   const hoursPattern = /\b(?:segunda|terça|quarta|quinta|sexta|sábado|domingo|monday|tuesday|wednesday|thursday|friday|saturday|sunday|horário|hours|open|aberto)\b[^.]{0,80}\b\d{1,2}(?::|h)\d{0,2}\b/i;
   const hasHours = hasValue(schemaHours) || hoursPattern.test(visibleText);
   const hasFaqSchema = jsonLd.objects.some((object) => typesOf(object).includes('FAQPage'));
   const questionCount = (visibleText.match(/\?/g) || []).length;
-  const hasFaq = hasFaqSchema || /\b(?:faq|perguntas frequentes|frequently asked questions)\b/i.test(visibleText) || questionCount >= 3;
+  const hasFaqHeading = /\b(?:faq|perguntas frequentes|frequently asked questions)\b/i.test(visibleText);
+  const hasFaq = hasFaqSchema || hasFaqHeading;
   const serviceWords = visibleText.match(/\b(?:serviços|servicos|services|produtos|products|atendimento|agende|book|buy|comprar|delivery|entrega|orçamento|orcamento|quote)\b/gi) || [];
   const hasServices = visibleText.length >= 500 && serviceWords.length >= 2;
-  const sameAs = localBusiness?.sameAs;
+  const sameAs = businessEntity?.sameAs || jsonLd.objects.find((object) => hasValue(object?.sameAs))?.sameAs;
   const hasSameAs = hasValue(sameAs);
+  const hasPhoneSignal = hasPhone || hasValue(schemaPhone);
+  const whatsappLink = absoluteLinks.find((href) => /(?:wa\.me|api\.whatsapp\.com|chat\.whatsapp\.com)/i.test(href)) || schemaContactUrls.find((href) => /(?:wa\.me|api\.whatsapp\.com|chat\.whatsapp\.com)/i.test(href));
+  const hasWhatsAppSignal = hasWhatsApp || Boolean(whatsappLink);
   const robotsBlocksAll = /^\s*user-agent:\s*\*\s*$[\s\S]*?^\s*disallow:\s*\/\s*$/im.test(robots.text);
   const hasRobots = robots.ok && robots.text.trim().length > 0 && !robotsBlocksAll;
   const hasSitemap = sitemap.ok && /<(?:urlset|sitemapindex)\b/i.test(sitemap.text);
@@ -301,15 +327,15 @@ export async function auditUrl(input, options = {}) {
     ['identity', 'language', 3, lang ? 'pass' : 'fail', lang],
     ['identity', 'canonical', 3, canonical ? 'pass' : 'fail', canonical],
     ['identity', 'openGraph', 4, ogTitle && ogDescription && ogImage ? 'pass' : (ogTitle || ogDescription || ogImage) ? 'warn' : 'fail', [ogTitle, ogDescription, ogImage].filter(Boolean).join(' | ')],
-    ['contact', 'phone', 5, hasPhone ? 'pass' : 'fail', hasPhone ? copy.evidence.found : ''],
-    ['contact', 'whatsapp', 5, hasWhatsApp ? 'pass' : 'fail', absoluteLinks.find((href) => /whatsapp|wa\.me/i.test(href)) || ''],
+    ['contact', 'phone', 5, hasPhoneSignal ? 'pass' : 'fail', hasPhoneSignal ? copy.evidence.found : ''],
+    ['contact', 'whatsapp', 5, hasWhatsAppSignal ? 'pass' : 'fail', whatsappLink || ''],
     ['contact', 'address', 5, hasAddress ? 'pass' : 'fail', addressElement || (hasAddress ? copy.evidence.found : '')],
     ['contact', 'profileLinks', 5, profileLinks.length >= 2 ? 'pass' : profileLinks.length === 1 ? 'warn' : 'fail', profileLinks.slice(0, 3).join(' | ')],
-    ['local', 'localBusinessSchema', 8, localBusiness ? 'pass' : jsonLd.count ? 'warn' : 'fail', localBusiness ? typesOf(localBusiness).join(', ') : jsonLd.invalid ? copy.evidence.invalidJsonLd : ''],
+    ['local', 'localBusinessSchema', 8, localBusiness ? 'pass' : jsonLd.count ? 'warn' : 'fail', localBusiness ? typesOf(localBusiness).join(', ') : organization ? 'Organization' : jsonLd.invalid ? copy.evidence.invalidJsonLd : ''],
     ['local', 'schemaAddress', 4, hasSchemaAddress ? 'pass' : 'fail', hasSchemaAddress ? copy.evidence.found : ''],
     ['local', 'geo', 3, hasGeo ? 'pass' : 'fail', hasGeo ? `${geo.latitude}, ${geo.longitude}` : ''],
     ['local', 'openingHours', 5, hasHours ? 'pass' : 'fail', hasValue(schemaHours) ? copy.evidence.found : hasHours ? copy.evidence.found : ''],
-    ['aiContent', 'faq', 5, hasFaq ? 'pass' : 'fail', hasFaqSchema ? 'FAQPage' : hasFaq ? copy.evidence.found : ''],
+    ['aiContent', 'faq', 5, hasFaq ? 'pass' : questionCount >= 3 ? 'warn' : 'fail', hasFaqSchema ? 'FAQPage' : hasFaq ? copy.evidence.found : questionCount >= 3 ? `${questionCount} ?` : ''],
     ['aiContent', 'services', 5, hasServices ? 'pass' : visibleText.length >= 250 ? 'warn' : 'fail', `${visibleText.length} chars`],
     ['aiContent', 'sameAs', 5, hasSameAs ? 'pass' : profileLinks.length ? 'warn' : 'fail', Array.isArray(sameAs) ? sameAs.slice(0, 3).join(' | ') : sameAs || ''],
     ['discoverability', 'robots', 5, hasRobots ? 'pass' : robots.ok ? 'warn' : 'fail', robots.ok ? `HTTP ${robots.status}` : robots.error || `HTTP ${robots.status}`],
@@ -340,7 +366,7 @@ export async function auditUrl(input, options = {}) {
 
   return {
     tool: 'tocan-presence-check',
-    version: '0.1.0',
+    version: '0.1.1',
     language,
     requestedUrl: String(requestedUrl),
     finalUrl,
